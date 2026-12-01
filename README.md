@@ -1,41 +1,41 @@
 # PCX UE SDK Dumper
 
-一个在 Perception PCX 中运行的 Unreal Engine x64 反射导出工作台。搜进程、选目标、看导出进度，再从文件列表查看这一轮生成了什么。
+A read-only Unreal Engine reflection exporter for Perception PCX on Windows x64. Find a running process, follow the export as it runs, and inspect the generated type records and C++ header.
 
-![紫色工作台的时间线设计稿](docs/design/03-timeline.png)
+![Timeline design concept for the plum-colored export workspace](docs/design/03-timeline.png)
 
-*时间线概念图，由 AI 生成。图中的数据和控件用于展示视觉设计。*
+*AI-generated design concept. The controls, timings, and counts illustrate the intended interface.*
 
-## 工作台
+## The workspace
 
-进程选择器按应用、后台进程和 Windows 进程分组。按 **Ctrl+K** 可用窗口标题、程序名或 PID 搜索。选定进程后，**Overview** 显示导出配置，**Timeline** 展开各阶段的进度与错误，**Files** 列出本轮生成的文件。标题栏可拖动，窄窗口通过分页切换进程和详情。
+Press **Ctrl+K** to find a process by window title, executable name, or PID. The picker groups applications separately from background and Windows processes. Once you select a target, **Overview** shows the active export settings, **Timeline** shows progress and errors by stage, and **Files** lists the files produced by that run. Drag the title bar to move the workspace. At narrower widths, tabs let you switch between the process list and the inspector.
 
-![用模拟数据离线绘制的工作台界面](docs/pcx-dumper-workspace.png)
+![Offline preview of the implemented process picker and export timeline](docs/pcx-dumper-workspace.png)
 
-*实现预览使用工作台的绘制指令和模拟数据离线生成。*
+*Implementation preview rendered offline with the workspace's drawing code and sample data.*
 
-其余三张概念图展示了从选择目标到查看结果的流程。[进程搜索](docs/design/01-search.png) · [配置概览](docs/design/02-profile.png) · [导出结果](docs/design/04-results.png)
+Design gallery · [Process search](docs/design/01-search.png) · [Export profile](docs/design/02-profile.png) · [Results](docs/design/04-results.png)
 
-## 导出原理
+## How the export works
 
-| 步骤 | 工作台读取什么 | 得到什么 |
+| Step | What the exporter reads | What it learns |
 | --- | --- | --- |
-| 枚举对象 | `scan_objects()` 分块遍历全局对象数组 **GObjects**，核对对象内部索引与当前槽位 | 筛出类、结构体、函数、枚举和包等反射对象 |
-| 解析名字 | 遇到对象或字段的 `FName` 时，按索引查询名称池 **GNames**，并缓存已解析的名字 | 对象名、类型名和属性名等可读文本 |
-| 描述字段 | `export_struct()` 从 `ChildProperties` 开始沿字段链读取 `FProperty` 元数据，并记录父类型 | 字段的所属类型、名称、反射类型、相对偏移、元素大小和数组维度 |
+| Enumerate objects | `scan_objects()` walks the global object array (`GObjects`) in chunks and checks each object's internal index against its slot. | Which entries represent classes, structures, functions, enums, and packages. |
+| Resolve names | When it encounters an `FName`, the exporter looks up its index in the name pool (`GNames`) and caches the result. | The names of objects, types, and properties. |
+| Describe fields | `export_struct()` records the parent type and follows the `ChildProperties` chain to read each property's metadata. | The declaring type, field name, property type, byte offset, element size, and array dimension. |
 
-例如，名称池能给出 `Health` 这串文字。要知道哪个类声明了它、它占多少字节，还要看那个类的属性记录。如果它是结构体属性，内部成员的布局要看该结构体自己的字段表。导出的偏移描述类型布局，实例当前的血量属于另一类数据。
+For example, the name pool can resolve the string `Health`. The declaring class's property record tells you where that field sits and how much space it occupies. If the field is a structure, its own type record describes its members. These records describe the layout shared by instances. A character's current health is an instance value.
 
-脚本把结果写成逐行 JSON，再整理出供浏览的 `SDK.hpp`。扫描按顺序进行，期间对象可能发生变化。头文件覆盖能从反射记录还原的声明，部分容器、函数和枚举信息可能不完整。具体缺项请查看本次导出的错误与生成报告。
+The exporter writes newline-delimited JSON records and generates `SDK.hpp` for browsing the recovered declarations. Objects can change during the sequential scan. Container, function, and enum records can also be incomplete. Check `sdk-errors.json` and `sdk-generation-report.json` for issues from a particular run.
 
-## 使用
+## Run an export
 
-1. 将 `pcx-ue-sdk-dumper.em`、同名 `.cfg` 和 `fonts/` 复制到 PCX 的脚本目录，例如 `My Games`。
-2. 在配置文件中填写自己开发构建对应的 `gnames_rva` 和 `gobjects_rva`。示例值均为零。脚本依赖特定的对象数组、名称池和字段布局，切换引擎版本时需要核对兼容性。
-3. 在 PCX IDE 中加载脚本，选中目标进程并点击 **Start Dump**。默认输出根目录为 `UE-SDK-Dumps/`，本轮目录可在 **Files** 和 PCX 日志中查看。
+1. Copy `pcx-ue-sdk-dumper.em`, `pcx-ue-sdk-dumper.cfg`, and `fonts/` to the PCX scripts directory, such as `My Games`.
+2. Set `gnames_rva` and `gobjects_rva` in the configuration file to the relative virtual addresses for your development build. Both default to zero. Compatibility also depends on the object array, name pool, and field layouts used by your engine build.
+3. Load the script in the PCX IDE, select a process, and click **Start Dump**. Exports go under `UE-SDK-Dumps/` by default. The **Files** view and the PCX log show the directory for the current run.
 
-如需应用图标，在脚本目录运行 `Refresh-PcxAppIcons.ps1`，然后点击工作台的 **Refresh**。图标保存在本机。Nunito 的字体许可随字体分发。[字体许可](fonts/nunito/LICENSE_FONT)
+To display application icons, run `Refresh-PcxAppIcons.ps1` from the scripts directory, then click **Refresh**. Icons are cached locally. The bundled Nunito fonts include their [font license](fonts/nunito/LICENSE_FONT).
 
-## 验证
+## Validation
 
-运行 `python validate_pcx_sdk_dumper.py` 可检查脚本结构、只读调用约束、输出文件名与配置。首次发布准备期间仅执行离线检查，当前版本的完整导出仍待在 PCX 中复测。
+Run `python validate_pcx_sdk_dumper.py` to check the script structure, read-only API constraints, expected output filenames, and configuration. The offline checks passed for the initial release. An end-to-end export in PCX is still pending for this version.
