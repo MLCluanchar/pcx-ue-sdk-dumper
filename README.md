@@ -2,19 +2,31 @@
 
 A read-only Unreal Engine reflection exporter for Perception PCX on Windows x64. Find a running process, follow the export as it runs, and inspect the generated type records and C++ header.
 
-![Timeline design concept for the plum-colored export workspace](docs/design/03-timeline.png)
+![The Timeline tab shows the Functions stage in progress alongside the process list](docs/pcx-dumper-workspace.png)
 
-*AI-generated design concept. The controls, timings, and counts illustrate the intended interface.*
+*The workspace previews below were rendered offline from recorded drawing commands using sample processes and export data.*
 
 ## The workspace
 
 Press **Ctrl+K** to find a process by window title, executable name, or PID. The picker groups applications separately from background and Windows processes. Once you select a target, **Overview** shows the active export settings, **Timeline** shows progress and errors by stage, and **Files** lists the files produced by that run. Drag the title bar to move the workspace. At narrower widths, tabs let you switch between the process list and the inspector.
 
-![Offline preview of the implemented process picker and export timeline](docs/pcx-dumper-workspace.png)
+### From process search to export
 
-*Implementation preview rendered offline with the workspace's drawing code and sample data.*
+| Find a process | Review the export profile |
+| --- | --- |
+| [![Keyboard search with matching processes and PIDs](docs/previews/search.png)](docs/previews/search.png) | [![Overview tab with a selected process, included record types, and output directory](docs/previews/profile.png)](docs/previews/profile.png) |
 
-Design gallery · [Process search](docs/design/01-search.png) · [Export profile](docs/design/02-profile.png) · [Results](docs/design/04-results.png)
+After a run, **Files** lists the generated artifacts alongside elapsed time, type count, and issue count.
+
+![Completed sample export with the generated header, JSON records, and reports](docs/previews/files.png)
+
+### Compact layout
+
+At 320 × 280 pixels, the inspector shows one view at a time. These three states show an individual timeline stage, the output list, and the message shown when the selected process exits.
+
+| Timeline | Files | Process unavailable |
+| --- | --- | --- |
+| ![Compact timeline with Objects selected](docs/previews/compact.png) | ![Compact output list with file formats](docs/previews/compactFiles.png) | ![Failed run with the process unavailable message](docs/previews/error.png) |
 
 ## How the export works
 
