@@ -1,7 +1,7 @@
 // Generic external UE x64 reflection/SDK dumper for Perception PCX.
 // Load this script in the regular PCX IDE, choose a process in the on-screen list, then click Start Dump.
 // No target writes, no target function calls, no injection, no network features.
-// Supply the two build-specific RVAs in pcx-ue-sdk-dumper.cfg.
+// GNames/GObjects RVAs are auto-located for the selected process; pcx-ue-sdk-dumper.cfg is an optional manual override.
 namespace ue_sdk_dump {
 const std::string DEFAULT_OUTPUT="UE-SDK-Dumps";
 const uint64 OBJECT_LIMIT=1000000,MAX_READ=67108864,MAX_FIELDS=4096;
@@ -9,7 +9,8 @@ const uint64 OBJECT_LIMIT=1000000,MAX_READ=67108864,MAX_FIELDS=4096;
 proc_t owner;
 uint64 pid=0,base=0,gnames_rva=0,gobjects_rva=0,object_count=0,object_table=0;
 uint64 calls=0,bytes_read=0,error_count=0,unresolved_enums=0;
-bool include_functions=true,include_enums=true,dump_failed=false;
+uint64 gobjects_field_shift=0,item_object_offset=8,module_size=0;
+bool include_functions=true,include_enums=true,dump_failed=false,gnames_auto=false,gobjects_auto=false;
 std::string output_root=DEFAULT_OUTPUT,output_dir="",module_name="",last_error="";
 atomic_int64 loaded=atomic_int64(0),dump_requested=atomic_int64(0),dump_running=atomic_int64(0);
 mutex state_lock;
@@ -113,9 +114,11 @@ void record_type_count(uint64 value){lock_guard g=lock_guard(state_lock);trace.t
 std::string status_text(){lock_guard g=lock_guard(state_lock);return phase+" | "+detail;}
 
 void load_config(){
+ // RVAs default to zero and are auto-located for the selected process.
+ // The cfg file, when present, overrides auto-location with manual values.
  gnames_rva=0;gobjects_rva=0;include_functions=true;include_enums=true;output_root=DEFAULT_OUTPUT;
  std::string text="";try{text=std::filesystem::file_read("pcx-ue-sdk-dumper.cfg");}catch(...){}
- if(text.empty())println("[ue-dump] Set the build profile in pcx-ue-sdk-dumper.cfg.");
+ if(text.empty())println("[ue-dump] No config file; GNames/GObjects will be auto-located.");
  uint64 start=0;while(start<text.size()){
   uint64 end=text.find("\n",start);if(end==std::string::npos)end=text.size();std::string line=trim_text(text.substr(start,end-start));start=end+1;
   if(line.empty()||line[0]=='#')continue;uint64 split=line.find("=");if(split==std::string::npos)continue;
@@ -280,22 +283,14 @@ void enumerate_processes(){
 
 bool validate_pe(){
  std::vector<uint8> dos,pe;
- if(!read(base,64,dos)){
-  // base_address() can be stale or unavailable on a newly attached process.
-  // Recover only from the selected process's own module list; never bypass PE checks.
-  std::vector<module_info_t> modules=owner.get_module_list();uint64 fallback=0;
-  for(uint64 i=0;i<modules.size();i+=1)if(basename(modules[i].name())==module_name){fallback=modules[i].base();break;}
-  if(fallback==0&&modules.size()>0)fallback=modules[0].base();
-  if(pointer(fallback)&&fallback!=base&&read(fallback,64,dos))base=fallback;
- }
- if(dos.empty()){last_error="DOS header read failed at "+hex64(base)+"; process exited or invalid main module base";return false;}
- if(le(dos,0,2)!=0x5a4d){last_error="DOS signature mismatch at "+hex64(base)+" (expected MZ)";return false;}
+ if(!read(base,64,dos)){last_error="DOS header read failed";return false;}
+ if(le(dos,0,2)!=0x5a4d){last_error="DOS signature mismatch (expected MZ)";return false;}
  uint64 nt=le(dos,60,4);
  if(nt<64||nt>4096){last_error="PE header offset outside supported range";return false;}
- if(!read(base+nt,112,pe)){last_error="PE header read failed at "+hex64(base+nt);return false;}
+ if(!read(base+nt,112,pe)){last_error="PE header read failed";return false;}
  if(le(pe,0,4)!=0x4550){last_error="PE signature mismatch";return false;}
  if(le(pe,4,2)!=0x8664||le(pe,24,2)!=0x20b){last_error="Only x64 PE processes are supported";return false;}
- if(gnames_rva==0||gobjects_rva==0){last_error="GNames/GObjects RVA missing in pcx-ue-sdk-dumper.cfg";return false;}
+ if(gnames_rva==0||gobjects_rva==0){last_error="GNames/GObjects could not be auto-located; set the RVAs in pcx-ue-sdk-dumper.cfg";return false;}
  if(name(0)!="None"){last_error="GNames validation failed: entry 0 is not None";return false;}return true;
 }
 
@@ -316,7 +311,7 @@ bool prepare_output(){
 bool scan_objects(){
  set_status("Objects","Reading GObjects root");std::vector<uint8> root;
  if(!read(base+gobjects_rva,0x20,root)){last_error="Cannot read GObjects";return false;}
- object_table=le(root,0,8);object_count=le(root,8,4);uint64 max_count=le(root,12,4),chunks=le(root,16,4);
+ object_table=le(root,0,8);object_count=le(root,8+gobjects_field_shift,4);uint64 max_count=le(root,12+gobjects_field_shift,4),chunks=le(root,16+gobjects_field_shift,4);
  if(!pointer(object_table)||object_count==0||object_count>max_count||max_count>0x1000000||chunks==0){last_error="GObjects layout validation failed";return false;}
  uint64 total=object_count<OBJECT_LIMIT?object_count:OBJECT_LIMIT,chunk_entries=65536;
  type_rows.clear();function_rows.clear();enum_rows.clear();
@@ -329,7 +324,7 @@ bool scan_objects(){
   uint64 remaining=total-index,entries=remaining<chunk_entries?remaining:chunk_entries;
   std::vector<uint8> items;if(!read(chunk,entries*24,items)){last_error="Cannot read GObjects chunk";return false;}
   for(uint64 item=0;item<entries;item+=1,index+=1){
-   uint64 address=le(items,item*24+8,8);if(address==0||!pointer(address))continue;
+   uint64 address=le(items,item*24+item_object_offset,8);if(address==0||!pointer(address))continue;
    std::vector<uint8> h;if(!read(address,40,h))continue;if(le(h,12,4)!=index)continue;
    uint64 cls=le(h,16,8),outer=le(h,32,8);if(!pointer(cls)||(outer!=0&&!pointer(outer)))continue;
    std::string object_text=object_name(address),kind=object_name(cls);if(object_text.empty()||kind.empty())continue;
@@ -452,6 +447,180 @@ bool write_text(const std::string& path,const std::string& text){
 void save_errors(){
  errors_json="[";for(uint64 i=0;i<error_items.size();i+=1){if(i>0)errors_json+=",";errors_json+="\n "+error_items[i];}errors_json+="\n]\n";
  if(!write_text(output_dir+"/sdk-errors.json",errors_json))last_error="Failed to write sdk-errors.json";
+}
+
+// ---------------------------------------------------------------------------
+// Automatic GNames/GObjects location.
+// After a process is selected the dumper scans the main module's own data
+// sections for the FNamePool and the chunked object array. Candidates are
+// verified with the same decoding the exporter uses, then the normal
+// validation and scan stages run unchanged. Everything below is read-only.
+// ---------------------------------------------------------------------------
+struct SectionInfo {uint64 start=0,size=0;bool writable=false;std::string name;};
+std::vector<SectionInfo> sections;
+
+bool parse_sections(){
+ sections.clear();
+ std::vector<uint8> dos;
+ if(!read(base,64,dos)||le(dos,0,2)!=0x5a4d)return false;
+ uint64 nt=le(dos,60,4);if(nt<64||nt>4096)return false;
+ std::vector<uint8> hdr;
+ if(!read(base+nt,24,hdr)||le(hdr,0,4)!=0x4550)return false;
+ uint64 nsec=le(hdr,6,2),opt=le(hdr,20,2);
+ if(nsec==0||nsec>96)return false;
+ if(module_size==0)value(base+nt+24+56,4,module_size); // OptionalHeader.SizeOfImage
+ std::vector<uint8> raw;
+ if(!read(base+nt+24+opt,nsec*40,raw))return false;
+ for(uint64 i=0;i<nsec;i+=1){
+  uint64 o=i*40;SectionInfo s;
+  for(uint64 j=0;j<8;j+=1){uint8 c=raw[o+j];if(c==0)break;s.name+=static_cast<char>(c);}
+  uint64 vsz=le(raw,o+8,4),va=le(raw,o+12,4),ch=le(raw,o+36,4);
+  if(vsz==0)continue;
+  s.start=base+va;s.size=vsz>0x4000000?0x4000000:vsz;s.writable=(ch&0x80000000ULL)!=0;
+  sections.push_back(s);
+ }
+ return sections.size()>0;
+}
+// Pool blocks and object chunk tables are heap allocations outside the image.
+bool heap_pointer(uint64 p){
+ if(!pointer(p)||(p&0xf)!=0)return false;
+ if(module_size!=0&&p>=base&&p<base+module_size)return false;
+ return true;
+}
+// Block 0 of a real FNamePool starts with the serialized "None" entry,
+// immediately followed by "ByteProperty".
+bool gnames_block_valid(uint64 block){
+ if(!heap_pointer(block))return false;
+ std::vector<uint8> b;
+ if(!read(block,32,b))return false;
+ if((le(b,0,2)>>6)!=4||(le(b,0,2)&1)!=0)return false;
+ if(le(b,2,4)!=0x656e6f4e)return false; // "None"
+ uint64 h1=le(b,6,2);
+ if((h1>>6)!=12||(h1&1)!=0)return false;
+ std::string s="";
+ for(uint64 i=0;i<12;i+=1)s+=static_cast<char>(b[8+i]);
+ return s=="ByteProperty";
+}
+// Confirm a pool candidate by decoding names through the exporter's own name().
+bool accept_gnames(uint64 pool){
+ uint64 cur_block=0,cursor=0,block0=0;
+ if(!value(pool+8,4,cur_block)||!value(pool+12,4,cursor))return false;
+ if(cur_block>=8192||cursor==0||cursor>0x20000||(cursor&1)!=0)return false;
+ if(!value(pool+16,8,block0)||!gnames_block_valid(block0))return false;
+ uint64 saved=gnames_rva;gnames_rva=pool-base;
+ name_cache.clear();name_block_pointer_cache.clear();name_block_cache.clear();
+ bool ok=name(0)=="None"&&name(3)=="ByteProperty";
+ if(!ok){gnames_rva=saved;name_cache.clear();name_block_pointer_cache.clear();name_block_cache.clear();}
+ return ok;
+}
+// Detect the object array header: table pointer followed by Num/Max/NumChunks/
+// MaxChunks. Max capacity is reserved up-front, so Max==MaxChunks*0x10000 while
+// NumChunks only counts committed chunks. shift=8 also accepts the stock layout
+// that keeps a null PreAllocatedObjects slot between the table pointer and Num.
+int64 gobjects_shift(const std::vector<uint8>& b,uint64 o){
+ uint64 p=le(b,o,8);
+ if(p==0||!pointer(p))return -1;
+ for(uint64 t=0;t<2;t+=1){
+  uint64 shift=t*8;
+  if(shift==8&&le(b,o+8,8)!=0)continue;
+  uint64 num=le(b,o+8+shift,4),mx=le(b,o+12+shift,4),nchunks=le(b,o+16+shift,4),mchunks=le(b,o+20+shift,4);
+  if(num<100||num>mx||mx==0||mx>0x4000000)continue;
+  if(mx!=mchunks*0x10000||mchunks==0||mchunks>0x2000||nchunks>mchunks)continue;
+  return static_cast<int64>(shift);
+ }
+ return -1;
+}
+// Walk chunk 0 and check object headers (and names, once GNames is known).
+// Also determines whether this build stores the object pointer at item+8 or +0.
+bool verify_gobjects(uint64 candidate,uint64 shift){
+ uint64 table=0;
+ if(!value(candidate,8,table)||!pointer(table))return false;
+ uint64 chunk0=0;
+ if(!value(table,8,chunk0)||!pointer(chunk0))return false;
+ std::vector<uint8> items;
+ if(!read(chunk0,24*24,items))return false;
+ bool use_names=gnames_rva!=0;
+ uint64 offs[2];offs[0]=item_object_offset;offs[1]=item_object_offset==8?0:8;
+ for(uint64 t=0;t<2;t+=1){
+  uint64 good=0;
+  for(uint64 i=0;i<24&&good<4;i+=1){
+   uint64 address=le(items,i*24+offs[t],8);
+   if(address==0||!pointer(address))continue;
+   std::vector<uint8> h;
+   if(!read(address,40,h))continue;
+   if(le(h,12,4)!=i)continue;
+   uint64 cls=le(h,16,8),outer=le(h,32,8);
+   if(!pointer(cls)||(outer!=0&&!pointer(outer)))continue;
+   if(use_names&&(object_name(address).empty()||object_name(cls).empty()))continue;
+   good+=1;
+  }
+  if(good>=3){gobjects_field_shift=shift;item_object_offset=offs[t];return true;}
+ }
+ return false;
+}
+// Read a scan window; fall back to per-page reads so a single unmapped page
+// does not black out a whole megabyte of candidates (partial rvm failures).
+bool read_window(uint64 at,uint64 n,std::vector<uint8>& out){
+ if(read(at,n,out))return true;
+ out.clear();out.resize(n);bool any=false;
+ for(uint64 off=0;off<n;off+=0x1000){
+  uint64 want=n-off>0x1000?0x1000:n-off;
+  std::vector<uint8> page;
+  if(read(at+off,want,page)&&page.size()==want){for(uint64 i=0;i<want;i+=1)out[off+i]=page[i];any=true;}
+ }
+ return any;
+}
+bool scan_sections_for(bool find_names){
+ if(sections.empty()&&!parse_sections())return false;
+ for(int64 pass=0;pass<2;pass+=1){
+  for(uint64 s=0;s<sections.size();s+=1){
+   if(sections[s].size<0x40)continue;
+   if(pass==0&&!sections[s].writable)continue;
+   if(pass==1&&sections[s].writable)continue;
+   set_status("Starting",std::string(find_names?"Locating GNames in ":"Locating GObjects in ")+sections[s].name);
+   uint64 at=0;
+   while(at<sections[s].size){
+    if(loaded.load()==0)return false;
+    uint64 left=sections[s].size-at,want=left>0x100000?0x100000:left;
+    std::vector<uint8> b;
+    if(!read_window(sections[s].start+at,want,b)){at+=want;continue;}
+    for(uint64 o=0;o+0x40<=b.size();o+=8){
+     if(find_names){
+      uint64 cblock=le(b,o+8,4);
+      if(cblock>=8192)continue;
+      uint64 cursor=le(b,o+12,4);
+      if(cursor==0||cursor>0x20000||(cursor&1)!=0)continue;
+      if(!heap_pointer(le(b,o+16,8)))continue;
+      uint64 mark=cblock<4?cblock:4;bool seq=true;
+      for(uint64 k=1;k<=mark;k+=1)if(!heap_pointer(le(b,o+16+k*8,8))){seq=false;break;}
+      if(!seq)continue;
+      if(cblock<=6&&le(b,o+16+(cblock+1)*8,8)!=0)continue;
+      if(accept_gnames(sections[s].start+at+o)){gnames_auto=true;println("[ue-dump] GNames auto-located, RVA "+hex64(gnames_rva));return true;}
+     }else{
+      int64 shift=gobjects_shift(b,o);
+      if(shift<0)continue;
+      if(verify_gobjects(sections[s].start+at+o,static_cast<uint64>(shift))){
+       gobjects_rva=sections[s].start+at+o-base;gobjects_auto=true;
+       println("[ue-dump] GObjects auto-located, RVA "+hex64(gobjects_rva)+" shift="+std::to_string(gobjects_field_shift)+" item_offset="+std::to_string(item_object_offset));
+       return true;
+      }
+     }
+    }
+    at+=want>0x40?want-0x40:want;
+   }
+  }
+ }
+ return false;
+}
+bool auto_locate(){
+ gnames_auto=false;gobjects_auto=false;
+ bool ok_names=gnames_rva!=0,ok_objects=gobjects_rva!=0;
+ if(!ok_names)ok_names=scan_sections_for(true);
+ if(!ok_objects)ok_objects=scan_sections_for(false);
+ if(ok_names&&ok_objects)return true;
+ std::string missing=!ok_names&&!ok_objects?"GNames and GObjects":(!ok_names?"GNames":"GObjects");
+ last_error="Auto-locate failed for "+missing+"; set gnames_rva/gobjects_rva in pcx-ue-sdk-dumper.cfg";
+ return false;
 }
 
 std::map<std::string,int64> header_index;
@@ -579,13 +748,15 @@ bool generate_header(){
 
 void run_dump(uint64 target_pid,const std::string& target_name){
  dump_running.store(1);dump_failed=false;error_count=0;unresolved_enums=0;error_items.clear();errors_json="[]";last_error="";output_dir="";
+ gobjects_field_shift=0;item_object_offset=8;module_size=0;gnames_auto=false;gobjects_auto=false;sections.clear();
  calls=0;bytes_read=0;name_cache.clear();object_name_cache.clear();field_class_cache.clear();name_block_pointer_cache.clear();name_block_cache.clear();
  try{
   set_status("Starting","PID "+std::to_string(target_pid));owner=ref_process(static_cast<uint32>(target_pid));
   if(!owner.alive()||owner.pid()!=target_pid){last_error="Selected process is no longer available";dump_failed=true;}
   if(!dump_failed){pid=target_pid;module_name=target_name;base=owner.base_address();load_config();
    {lock_guard g=lock_guard(state_lock);trace.profile_root=output_root;trace.profile_functions=include_functions;trace.profile_enums=include_enums;}
-   if(!pointer(base))base=0;}
+   if(!pointer(base)){last_error="Invalid module base";dump_failed=true;}}
+  if(!dump_failed&&(gnames_rva==0||gobjects_rva==0)){set_status("Starting","Auto-locating GNames/GObjects");if(!auto_locate())dump_failed=true;}
   if(!dump_failed&&!validate_pe())dump_failed=true;
   if(!dump_failed&&!prepare_output())dump_failed=true;
   if(!dump_failed&&!scan_objects())dump_failed=true;
@@ -600,6 +771,8 @@ void run_dump(uint64 target_pid,const std::string& target_name){
    if(!write_text(output_dir+"/sdk-generation-report.json",report))add_error("sdk-generation-report.json","write/readback failed");
    std::string manifest="{\n \"tool\": \"PCX UeSdkDumper\",\n \"version\": 1,\n \"read_only_external\": true,\n \"pid\": "+std::to_string(pid)+
     ",\n \"module\": "+q(module_name)+",\n \"module_base\": "+q(hex64(base))+",\n \"gnames_rva\": "+q(hex64(gnames_rva))+",\n \"gobjects_rva\": "+q(hex64(gobjects_rva))+
+    ",\n \"gnames_source\": "+q(gnames_auto?"auto-located":"config")+",\n \"gobjects_source\": "+q(gobjects_auto?"auto-located":"config")+
+    ",\n \"gobjects_field_shift\": "+std::to_string(gobjects_field_shift)+",\n \"fuobject_item_object_offset\": "+std::to_string(item_object_offset)+
     ",\n \"types\": "+std::to_string(types.size())+",\n \"functions\": "+std::to_string(functions.size())+",\n \"enums\": "+std::to_string(enums.size())+
     ",\n \"unresolved_enums\": "+std::to_string(unresolved_enums)+",\n \"errors\": "+std::to_string(error_count)+",\n \"rvm_calls\": "+std::to_string(calls)+
     ",\n \"bytes_read\": "+std::to_string(bytes_read)+",\n \"output_directory\": "+q(output_dir)+"\n}\n";
