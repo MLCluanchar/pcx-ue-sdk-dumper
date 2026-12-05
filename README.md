@@ -42,9 +42,11 @@ The exporter writes newline-delimited JSON records and generates `SDK.hpp` for b
 
 ## Run an export
 
-1. Copy `pcx-ue-sdk-dumper.em`, `pcx-ue-sdk-dumper.cfg`, and `fonts/` to the PCX scripts directory, such as `My Games`.
-2. Set `gnames_rva` and `gobjects_rva` in the configuration file to the relative virtual addresses for your development build. Both default to zero. Compatibility also depends on the object array, name pool, and field layouts used by your engine build.
-3. Load the script in the PCX IDE, select a process, and click **Start Dump**. Exports go under `UE-SDK-Dumps/` by default. The **Files** view and the PCX log show the directory for the current run.
+1. Copy `pcx-ue-sdk-dumper.em` and `fonts/` to the PCX scripts directory, such as `My Games`.
+2. Load the script in the PCX IDE, select the process for your development build, and click **Start Dump**. Starting with v0.2.0, the dumper locates `GNames` and `GObjects` automatically before continuing with its existing validation.
+3. Open **Files** or check the PCX log for the output directory. Exports go under `UE-SDK-Dumps/` by default.
+
+If automatic lookup fails, the status message names the missing global. You can provide a known relative virtual address for either global in the optional `pcx-ue-sdk-dumper.cfg`. Leave `gnames_rva` or `gobjects_rva` at `0` to keep automatic lookup enabled for that entry. Compatibility depends on the name pool, object array, and field layouts in your engine build.
 
 To display application icons, run `Refresh-PcxAppIcons.ps1` from the scripts directory, then click **Refresh**. Icons are cached locally. The bundled Nunito fonts include their [font license](fonts/nunito/LICENSE_FONT).
 
